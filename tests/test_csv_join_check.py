@@ -1,0 +1,212 @@
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import csv_join_check  # noqa: E402
+
+
+class JoinCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, name, text):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def run_tool(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = csv_join_check.main(["csv_join_check.py"] + list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def analyse(self, left, right, columns=("id",)):
+        left_path = self.write("left.csv", left)
+        right_path = self.write("right.csv", right)
+        return csv_join_check.analyse(left_path, right_path, list(columns))
+
+
+class RowCounts(JoinCase):
+    def test_perfect_match_is_clean(self):
+        result = self.analyse("id,v\n1,a\n2,b\n", "id,w\n1,x\n2,y\n")
+        self.assertEqual(result["result_rows"]["inner"], 2)
+        self.assertEqual(result["result_rows"]["left"], 2)
+        self.assertEqual(result["only_in_left"]["count"], 0)
+        self.assertEqual(csv_join_check.warnings(result), [])
+
+    def test_unmatched_left_key_is_counted_as_dropped_rows(self):
+        result = self.analyse("id,v\n1,a\n2,b\n3,c\n", "id,w\n1,x\n2,y\n")
+        self.assertEqual(result["only_in_left"]["count"], 1)
+        self.assertEqual(result["result_rows"]["inner"], 2)
+        self.assertEqual(result["result_rows"]["left"], 3)
+
+    def test_unmatched_key_appearing_twice_drops_two_rows(self):
+        result = self.analyse("id,v\n1,a\n9,b\n9,c\n", "id,w\n1,x\n")
+        self.assertEqual(result["only_in_left"]["count"], 1)
+        self.assertEqual(result["result_rows"]["left"] - result["result_rows"]["inner"], 2)
+
+    def test_duplicate_keys_multiply_the_join(self):
+        result = self.analyse("id,v\n1,a\n", "id,w\n1,x\n1,y\n")
+        self.assertEqual(result["duplicate_keys"]["right"]["count"], 1)
+        self.assertEqual(result["result_rows"]["inner"], 2)
+
+    def test_duplicates_on_both_sides_multiply_together(self):
+        result = self.analyse("id,v\n1,a\n1,b\n", "id,w\n1,x\n1,y\n1,z\n")
+        self.assertEqual(result["result_rows"]["inner"], 6)
+
+    def test_left_duplicates_alone_are_not_a_warning(self):
+        # two orders from one customer is a many-to-one join, not a problem
+        result = self.analyse("id,v\n1,a\n1,b\n", "id,w\n1,x\n")
+        self.assertEqual(result["duplicate_keys"]["left"]["count"], 1)
+        self.assertEqual(csv_join_check.warnings(result), [])
+
+    def test_right_duplicates_are_a_warning(self):
+        result = self.analyse("id,v\n1,a\n", "id,w\n1,x\n1,y\n")
+        self.assertEqual(len(csv_join_check.warnings(result)), 1)
+
+    def test_empty_key_rows_are_counted_and_never_match(self):
+        result = self.analyse("id,v\n,a\n1,b\n", "id,w\n,x\n1,y\n")
+        self.assertEqual(result["empty_keys"]["left"], 1)
+        self.assertEqual(result["empty_keys"]["right"], 1)
+        self.assertEqual(result["result_rows"]["inner"], 1)
+
+    def test_rows_are_counted_even_when_a_file_is_empty_of_data(self):
+        result = self.analyse("id,v\n", "id,w\n1,x\n")
+        self.assertEqual(result["rows"]["left"], 0)
+        self.assertEqual(result["result_rows"]["inner"], 0)
+
+
+class Matching(JoinCase):
+    def test_case_and_space_near_miss_is_reported(self):
+        result = self.analyse("id,v\nC-01,a\n", "id,w\n c-01 ,x\n")
+        self.assertEqual(result["only_in_left"]["count"], 1)
+        self.assertEqual(len(result["near_misses"]), 1)
+        self.assertEqual(result["near_misses"][0]["left"], "C-01")
+
+    def test_exact_match_is_not_a_near_miss(self):
+        result = self.analyse("id,v\nC-01,a\n", "id,w\nC-01,x\n")
+        self.assertEqual(result["near_misses"], [])
+
+    def test_multi_column_key(self):
+        result = self.analyse("region,sku,v\nEU,A,1\nEU,B,2\nUS,A,3\n",
+                              "region,sku,w\nEU,A,x\nEU,B,y\n", columns=("region", "sku"))
+        self.assertEqual(result["distinct_keys"]["left"], 3)
+        self.assertEqual(result["only_in_left"]["count"], 1)
+        self.assertEqual(result["only_in_left"]["examples"], ["US|A"])
+
+    def test_bom_and_quoted_comma_are_handled(self):
+        left = '\ufeffid,v\n"a,b",1\n2,x\n'
+        right = 'id,w\n"a,b",y\n2,z\n'
+        result = self.analyse(left, right)
+        self.assertEqual(result["result_rows"]["inner"], 2)
+        self.assertEqual(result["only_in_left"]["count"], 0)
+
+
+class Errors(JoinCase):
+    def test_missing_column_names_the_ones_that_exist(self):
+        left = self.write("left.csv", "id,v\n1,a\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, err = self.run_tool(left, right, "--on", "customer")
+        self.assertEqual(code, 2)
+        self.assertIn("no column 'customer'", err)
+        self.assertIn("'id'", err)
+
+    def test_missing_file_exits_two(self):
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, err = self.run_tool(os.path.join(self.tmp, "nope.csv"), right, "--on", "id")
+        self.assertEqual(code, 2)
+        self.assertIn("no such file", err)
+
+    def test_file_without_a_header_exits_two(self):
+        empty = self.write("empty.csv", "")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, err = self.run_tool(empty, right, "--on", "id")
+        self.assertEqual(code, 2)
+        self.assertIn("no header", err)
+
+    def test_missing_on_flag_is_a_usage_error(self):
+        left = self.write("left.csv", "id,v\n1,a\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, err = self.run_tool(left, right)
+        self.assertEqual(code, 2)
+        self.assertIn("usage:", err)
+
+    def test_one_file_is_a_usage_error(self):
+        left = self.write("left.csv", "id,v\n1,a\n")
+        code, _, err = self.run_tool(left, "--on", "id")
+        self.assertEqual(code, 2)
+        self.assertIn("usage:", err)
+
+    def test_unknown_option_exits_two(self):
+        code, _, err = self.run_tool("--explain")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown option", err)
+
+    def test_bad_limit_exits_two(self):
+        left = self.write("left.csv", "id,v\n1,a\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, err = self.run_tool(left, right, "--on", "id", "--limit", "lots")
+        self.assertEqual(code, 2)
+        self.assertIn("--limit", err)
+
+
+class Command(JoinCase):
+    def test_clean_join_exits_zero(self):
+        left = self.write("left.csv", "id,v\n1,a\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, out, _ = self.run_tool(left, right, "--on", "id")
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing here would change the row count", out)
+
+    def test_lost_rows_exit_one_and_say_how_many(self):
+        left = self.write("left.csv", "id,v\n1,a\n2,b\n3,c\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, out, _ = self.run_tool(left, right, "--on", "id")
+        self.assertEqual(code, 1)
+        self.assertIn("drops 2 rows", out)
+
+    def test_left_duplicates_alone_exit_zero(self):
+        left = self.write("left.csv", "id,v\n1,a\n1,b\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, _, _ = self.run_tool(left, right, "--on", "id")
+        self.assertEqual(code, 0)
+
+    def test_json_has_the_documented_shape(self):
+        left = self.write("left.csv", "id,v\n1,a\n2,b\n")
+        right = self.write("right.csv", "id,w\n1,x\n")
+        code, out, _ = self.run_tool(left, right, "--on", "id", "--json")
+        self.assertEqual(code, 1)
+        payload = json.loads(out)
+        for key in ("left", "right", "on", "rows", "empty_keys", "distinct_keys", "only_in_left",
+                    "only_in_right", "duplicate_keys", "result_rows", "near_misses", "warnings"):
+            self.assertIn(key, payload)
+        self.assertEqual(payload["on"], ["id"])
+        self.assertEqual(payload["result_rows"], {"inner": 1, "left": 2})
+        self.assertEqual(len(payload["warnings"]), 1)
+
+    def test_limit_caps_the_examples(self):
+        left = self.write("left.csv", "id,v\n" + "".join("%d,a\n" % n for n in range(10)))
+        right = self.write("right.csv", "id,w\n0,x\n")
+        code, out, _ = self.run_tool(left, right, "--on", "id", "--limit", "2")
+        self.assertEqual(code, 1)
+        line = [row for row in out.splitlines() if row.strip().startswith("only in left")][0]
+        self.assertEqual(line.count(","), 1)
+
+    def test_help_exits_zero(self):
+        code, out, _ = self.run_tool("--help")
+        self.assertEqual(code, 0)
+        self.assertIn("csv-join-check", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
