@@ -112,6 +112,57 @@ class Matching(JoinCase):
         self.assertEqual(result["only_in_left"]["count"], 0)
 
 
+class ProjectionMatchesARealJoin(JoinCase):
+    """The README says the row counts are computed exactly, not estimated.
+
+    So the test performs the join the slow, obvious way and compares. If the
+    arithmetic ever drifts, this fails even when every other assertion still
+    agrees with the formula.
+    """
+
+    def real_join(self, left_text, right_text, column="id", columns=None):
+        import csv as csv_module
+        left_path = self.write("left.csv", left_text)
+        right_path = self.write("right.csv", right_text)
+        with open(left_path, newline="", encoding="utf-8") as handle:
+            left_rows = [row for row in csv_module.DictReader(handle)]
+        with open(right_path, newline="", encoding="utf-8") as handle:
+            right_rows = [row for row in csv_module.DictReader(handle)]
+        keys = columns or [column]
+        def key(row):
+            return tuple(row.get(name, "") for name in keys)
+        left = [row for row in left_rows if all(part != "" for part in key(row))]
+        right = [row for row in right_rows if all(part != "" for part in key(row))]
+        inner = sum(1 for a in left for b in right if key(a) == key(b))
+        left_join = inner + sum(1 for a in left if not any(key(a) == key(b) for b in right))
+        return left_path, right_path, inner, left_join
+
+    def test_counts_match_a_row_by_row_join(self):
+        left = "id,v\n1,a\n1,b\n2,c\n3,d\n9,e\n,e\n"
+        right = "id,w\n1,x\n1,y\n2,z\n4,q\n,e\n"
+        left_path, right_path, inner, left_join = self.real_join(left, right)
+        result = csv_join_check.analyse(left_path, right_path, ["id"])
+        self.assertEqual(result["result_rows"]["inner"], inner)
+        self.assertEqual(result["result_rows"]["left"], left_join)
+
+    def test_counts_match_when_nothing_matches(self):
+        left = "id,v\n1,a\n2,b\n"
+        right = "id,w\n8,x\n9,y\n"
+        left_path, right_path, inner, left_join = self.real_join(left, right)
+        result = csv_join_check.analyse(left_path, right_path, ["id"])
+        self.assertEqual(result["result_rows"]["inner"], 0)
+        self.assertEqual(result["result_rows"]["left"], 2)
+
+    def test_counts_match_on_a_composite_key(self):
+        left = "region,sku,v\nEU,A,1\nEU,A,2\nEU,B,3\nUS,A,4\n"
+        right = "region,sku,w\nEU,A,x\nEU,A,y\nEU,B,z\n"
+        left_path, right_path, inner, left_join = self.real_join(
+            left, right, columns=["region", "sku"])
+        result = csv_join_check.analyse(left_path, right_path, ["region", "sku"])
+        self.assertEqual(result["result_rows"]["inner"], inner)
+        self.assertEqual(result["result_rows"]["left"], left_join)
+
+
 class Errors(JoinCase):
     def test_missing_column_names_the_ones_that_exist(self):
         left = self.write("left.csv", "id,v\n1,a\n")
