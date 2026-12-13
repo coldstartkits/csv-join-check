@@ -1,5 +1,7 @@
 # csv-join-check
 
+![tests](https://github.com/coldstartkits/csv-join-check/actions/workflows/tests.yml/badge.svg)
+
 You joined two exports on `customer_id` and the row count fell from 12,000 to 9,400. Which rows did it eat?
 
 For anyone about to join two CSVs who wants to know what the join will do to the row count before trusting the result: the keys that match nothing, the keys that appear twice, and the rows whose key is empty and will never match anything.
