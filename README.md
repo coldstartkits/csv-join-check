@@ -65,7 +65,7 @@ This is the whole tool, not a sample of one. There is nothing to buy, no account
 python3 -m unittest discover -s tests
 ```
 
-30 tests. They build the CSVs in a temp directory and check the arithmetic that matters: an unmatched key dropping the rows it really drops (including when it appears twice), duplicates on both sides multiplying together, empty keys never matching, a multi-column key, a BOM and a quoted comma in a header and a key, and every exit code. One more checks that duplicate keys on the left, which are the normal many-to-one case, do not raise a warning.
+32 tests. They build the CSVs in a temp directory and check the arithmetic that matters: an unmatched key dropping the rows it really drops (including when it appears twice), duplicates on both sides multiplying together, empty keys never matching, a multi-column key, a BOM and a quoted comma in a header and a key, and every exit code. One more checks that duplicate keys on the left, which are the normal many-to-one case, do not raise a warning.
 
 Requires Python 3.8 or newer. No dependencies, no build step.
 
